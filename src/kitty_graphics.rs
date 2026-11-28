@@ -166,7 +166,9 @@ where
             };
 
             rt.block_on(async move {
-                let Ok(async_fd) = tokio::io::unix::AsyncFd::new(io_file) else {
+                // SAFETY: `io_file` is an owned `std::fs::File` cloned from the PTY master fd;
+                // its file descriptor remains valid and exclusively owned by `async_fd` until drop.
+                let Ok(async_fd) = (unsafe { tokio::io::unix::AsyncFd::register(io_file) }) else {
                     log::error!("failed to register pty fd with AsyncFd");
                     return;
                 };
