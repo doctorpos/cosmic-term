@@ -67,6 +67,8 @@ use menu::menu_bar;
 mod menu;
 
 use terminal::{Terminal, TerminalPaneGrid, TerminalScroll};
+#[cfg(unix)]
+mod kitty_graphics;
 mod terminal;
 
 use terminal_box::terminal_box;

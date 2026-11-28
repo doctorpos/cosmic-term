@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/cosmic-kitty-core"]
+resolver = "2"
+
 [package]
 name = "cosmic-term"
 version = "1.12.0"
@@ -8,6 +12,7 @@ rust-version = "1.93"
 
 [dependencies]
 alacritty_terminal = "0.26.0"
+cosmic-kitty-core = { path = "crates/cosmic-kitty-core" }
 hex_color = { version = "3", features = ["serde"] }
 indexmap = "2"
 log = "0.4"
@@ -17,7 +22,7 @@ regex = "1"
 ron = "0.12"
 serde = { version = "1", features = ["serde_derive"] }
 shlex = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync", "rt", "net"] }
 # CLI arguments
 clap_lex = "1.1"
 # Internationalization

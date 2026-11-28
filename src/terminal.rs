@@ -1,7 +1,8 @@
+#[cfg(not(unix))]
+use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, Notify, OnResize, WindowSize},
-    event_loop::{EventLoop, Msg, Notifier},
     grid::Dimensions,
     index::{Boundary, Column, Direction, Line, Point, Side},
     selection::{Selection, SelectionType},
@@ -39,6 +40,11 @@ use tokio::sync::mpsc;
 
 pub use alacritty_terminal::grid::Scroll as TerminalScroll;
 
+#[cfg(unix)]
+use crate::kitty_graphics::{
+    KittyHandleCache, KittyPtyNotifier, SharedCellMetrics, SharedGraphicsStore,
+    spawn_kitty_pty_loop,
+};
 use crate::{
     config::{ColorSchemeKind, Config as AppConfig, ProfileId},
     menu::MenuState,
@@ -254,7 +260,16 @@ pub struct Terminal {
     default_attrs: Attrs<'static>,
     dim_font_weight: Weight,
     mouse_reporter: MouseReporter,
+    #[cfg(unix)]
+    notifier: KittyPtyNotifier,
+    #[cfg(not(unix))]
     notifier: Notifier,
+    #[cfg(unix)]
+    kitty_graphics: SharedGraphicsStore,
+    #[cfg(unix)]
+    kitty_cell_metrics: SharedCellMetrics,
+    #[cfg(unix)]
+    kitty_handle_cache: KittyHandleCache,
     search_regex_opt: Option<RegexSearch>,
     search_value: String,
     shell_pid: Option<u32>,
@@ -335,10 +350,27 @@ impl Terminal {
         #[cfg(windows)]
         let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
 
-        let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
-        let notifier = Notifier(pty_event_loop.channel());
-        let _pty_join_handle = pty_event_loop.spawn();
+        #[cfg(unix)]
+        let (notifier, kitty_graphics, kitty_cell_metrics, kitty_handle_cache) = {
+            let graphics = Arc::new(Mutex::new(cosmic_kitty_core::GraphicsStore::default()));
+            let metrics = SharedCellMetrics::new(cell_width, cell_height);
+            let notifier = spawn_kitty_pty_loop(
+                term.clone(),
+                event_proxy,
+                pty,
+                graphics.clone(),
+                metrics.clone(),
+            )?;
+            (notifier, graphics, metrics, KittyHandleCache::default())
+        };
+        #[cfg(not(unix))]
+        let notifier = {
+            let pty_event_loop =
+                EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
+            let notifier = Notifier(pty_event_loop.channel());
+            let _pty_join_handle = pty_event_loop.spawn();
+            notifier
+        };
 
         Ok(Self {
             active_regex_match: None,
@@ -355,6 +387,12 @@ impl Terminal {
             mouse_reporter: Default::default(),
             needs_update: true,
             notifier,
+            #[cfg(unix)]
+            kitty_graphics,
+            #[cfg(unix)]
+            kitty_cell_metrics,
+            #[cfg(unix)]
+            kitty_handle_cache,
             profile_id_opt,
             search_regex_opt: None,
             search_value: String::new(),
@@ -758,9 +796,51 @@ impl Terminal {
             cell_width,
             cell_height,
         };
+        #[cfg(unix)]
+        self.kitty_cell_metrics.set(cell_width, cell_height);
         self.resize(old_size.width, old_size.height);
 
         self.update();
+    }
+
+    #[cfg(unix)]
+    pub fn visible_kitty_placements(&self) -> Vec<cosmic_kitty_core::VisiblePlacement> {
+        let (viewport_top, screen_lines) = {
+            let term = self.term.lock();
+            let grid = term.grid();
+            let history = grid.history_size() as i64;
+            let offset = grid.display_offset() as i64;
+            (history - offset, grid.screen_lines())
+        };
+        self.kitty_graphics
+            .lock()
+            .map(|store| {
+                store.visible_placements(
+                    viewport_top,
+                    screen_lines,
+                    self.size.cell_width,
+                    self.size.cell_height,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub fn draw_kitty_layer(
+        &mut self,
+        renderer: &mut cosmic::Renderer,
+        placements: &[cosmic_kitty_core::VisiblePlacement],
+        view_position: cosmic::iced::Point,
+        clip_bounds: cosmic::iced::Rectangle,
+        above_text: bool,
+    ) {
+        self.kitty_handle_cache.draw_layer(
+            renderer,
+            placements,
+            view_position,
+            clip_bounds,
+            above_text,
+        );
     }
 
     pub fn update(&mut self) -> bool {
@@ -1272,6 +1352,9 @@ impl<'a, T> Iterator for HintPostProcessor<'a, T> {
 impl Drop for Terminal {
     fn drop(&mut self) {
         // Ensure shutdown on terminal drop
+        #[cfg(unix)]
+        self.notifier.shutdown();
+        #[cfg(not(unix))]
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }

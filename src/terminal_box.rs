@@ -723,12 +723,33 @@ where
             }
         });
 
+        let clip_bounds = Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32));
+        #[cfg(unix)]
+        let kitty_placements = terminal.visible_kitty_placements();
+        #[cfg(unix)]
+        terminal.draw_kitty_layer(
+            renderer,
+            &kitty_placements,
+            view_position,
+            clip_bounds,
+            false,
+        );
+
         renderer.fill_raw(Raw {
             buffer: terminal.buffer_weak(),
             position: view_position,
             color: Color::from_rgba(1.0, 1.0, 1.0, 1.0), // TODO
-            clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
+            clip_bounds,
         });
+
+        #[cfg(unix)]
+        terminal.draw_kitty_layer(
+            renderer,
+            &kitty_placements,
+            view_position,
+            clip_bounds,
+            true,
+        );
 
         // Draw scrollbar
         if let Some((start, end)) = terminal.scrollbar() {

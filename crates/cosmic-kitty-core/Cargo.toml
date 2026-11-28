@@ -1,0 +1,14 @@
+[package]
+name = "cosmic-kitty-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Pure-Rust, unsafe-free Kitty Graphics Protocol parser and bounded GPU store for cosmic-term"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+png = "0.17"
+
+[dev-dependencies]
+proptest = "1"
