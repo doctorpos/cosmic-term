@@ -199,21 +199,25 @@ where
                             }
                         }
                         readable = async_fd.readable() => {
+                            const MAX_LOCKED_READ: usize = 0x10_0000;
                             let Ok(mut guard) = readable else {
                                 break;
                             };
-                            let read_res = guard.try_io(|inner| inner.get_ref().read(&mut read_buf));
-                            match read_res {
-                                Ok(Ok(0)) => {
-                                    event_proxy.send_event(Event::Exit);
-                                    break;
-                                }
-                                Ok(Ok(n)) => {
-                                    let items = splitter.feed(&read_buf[..n]);
-                                    if !items.is_empty() {
-                                        let mut dirty = false;
-                                        {
-                                            let mut term_guard = term.lock_unfair();
+                            let mut dirty = false;
+                            let mut exited = false;
+                            let mut processed_bytes = 0usize;
+                            {
+                                let mut term_guard = term.lock_unfair();
+                                while processed_bytes < MAX_LOCKED_READ {
+                                    let read_res = guard.try_io(|inner| inner.get_ref().read(&mut read_buf));
+                                    match read_res {
+                                        Ok(Ok(0)) => {
+                                            exited = true;
+                                            break;
+                                        }
+                                        Ok(Ok(n)) => {
+                                            processed_bytes += n;
+                                            let items = splitter.feed(&read_buf[..n]);
                                             for item in items {
                                                 match item {
                                                     StreamItem::TerminalBytes(bytes) => {
@@ -252,22 +256,29 @@ where
                                                 }
                                             }
                                         }
-                                        if dirty {
-                                            event_proxy.send_event(Event::Wakeup);
+                                        Ok(Err(err)) => {
+                                            if err.kind() == io::ErrorKind::Interrupted {
+                                                continue;
+                                            }
+                                            if err.kind() == io::ErrorKind::WouldBlock {
+                                                break;
+                                            }
+                                            // EIO on Linux PTY master indicates child exit.
+                                            exited = true;
+                                            break;
+                                        }
+                                        Err(_would_block) => {
+                                            break;
                                         }
                                     }
                                 }
-                                Ok(Err(err)) => {
-                                    if err.kind() == io::ErrorKind::WouldBlock
-                                        || err.kind() == io::ErrorKind::Interrupted
-                                    {
-                                        continue;
-                                    }
-                                    // EIO on Linux PTY master indicates child exit.
-                                    event_proxy.send_event(Event::Exit);
-                                    break;
-                                }
-                                Err(_would_block) => {}
+                            }
+                            if exited {
+                                event_proxy.send_event(Event::Exit);
+                                break;
+                            }
+                            if dirty {
+                                event_proxy.send_event(Event::Wakeup);
                             }
                         }
                         writable = async_fd.writable(), if has_writes => {
