@@ -15,7 +15,7 @@ env:
 jobs:
   formal-tlaplus:
     name: TLA+ KittyGraphics Model Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -33,7 +33,7 @@ jobs:
 
   rust-checks:
     name: Rustfmt, Clippy & Tests (cosmic-term + cosmic-kitty-core)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
