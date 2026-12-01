@@ -46,7 +46,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Action, Terminal, TerminalScroll, menu::MenuState, terminal::Metadata};
+use crate::{
+    Action, Terminal, TerminalScroll, lens_adapter::HoverEvent, menu::MenuState, terminal::Metadata,
+};
 
 const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -119,6 +121,7 @@ pub struct TerminalBox<'a, Message> {
     mouse_inside_boundary: Option<bool>,
     on_middle_click: Option<Box<dyn Fn() -> Message + 'a>>,
     on_open_hyperlink: Option<Box<dyn Fn(String) -> Message + 'a>>,
+    on_hover_candidate: Option<Box<dyn Fn(Option<HoverEvent>) -> Message + 'a>>,
     on_window_focused: Option<Box<dyn Fn() -> Message + 'a>>,
     on_window_unfocused: Option<Box<dyn Fn() -> Message + 'a>>,
     key_binds: &'a HashMap<KeyBind, Action>,
@@ -147,6 +150,7 @@ where
             on_middle_click: None,
             key_binds,
             on_open_hyperlink: None,
+            on_hover_candidate: None,
             on_window_focused: None,
             on_window_unfocused: None,
             sharp_corners: false,
@@ -222,6 +226,14 @@ where
         on_open_hyperlink: Option<Box<dyn Fn(String) -> Message + 'a>>,
     ) -> Self {
         self.on_open_hyperlink = on_open_hyperlink;
+        self
+    }
+
+    pub fn on_hover_candidate(
+        mut self,
+        on_hover_candidate: Option<Box<dyn Fn(Option<HoverEvent>) -> Message + 'a>>,
+    ) -> Self {
+        self.on_hover_candidate = on_hover_candidate;
         self
     }
 
@@ -723,12 +735,33 @@ where
             }
         });
 
+        let clip_bounds = Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32));
+        #[cfg(unix)]
+        let kitty_placements = terminal.visible_kitty_placements();
+        #[cfg(unix)]
+        terminal.draw_kitty_layer(
+            renderer,
+            &kitty_placements,
+            view_position,
+            clip_bounds,
+            false,
+        );
+
         renderer.fill_raw(Raw {
             buffer: terminal.buffer_weak(),
             position: view_position,
             color: Color::from_rgba(1.0, 1.0, 1.0, 1.0), // TODO
-            clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
+            clip_bounds,
         });
+
+        #[cfg(unix)]
+        terminal.draw_kitty_layer(
+            renderer,
+            &kitty_placements,
+            view_position,
+            clip_bounds,
+            true,
+        );
 
         // Draw scrollbar
         if let Some((start, end)) = terminal.scrollbar() {
@@ -1479,6 +1512,34 @@ where
                             Some(location),
                             Some(&state.modifiers),
                         );
+                        if let Some(on_hover) = &self.on_hover_candidate
+                            && state.dragging.is_none()
+                            && !self.disabled
+                        {
+                            let detected = terminal.hover_cell_context(x, y).and_then(
+                                |(line_text, col_idx, osc8_uri)| {
+                                    cosmic_lens_core::detect::detect_hover_candidate(
+                                        &line_text,
+                                        col_idx,
+                                        osc8_uri.as_deref(),
+                                    )
+                                },
+                            );
+                            let next_key = detected.as_ref().map(|c| c.target.clone());
+                            if state.last_hover_target != next_key {
+                                state.last_hover_target = next_key;
+                                let ev = detected.map(|candidate| HoverEvent {
+                                    candidate,
+                                    anchor: p_global,
+                                    viewport: Size::new(
+                                        bounds.x + bounds.width,
+                                        bounds.y + bounds.height,
+                                    ),
+                                    local_cwd: terminal.working_directory(),
+                                });
+                                shell.publish(on_hover(ev));
+                            }
+                        }
                         Some((col, row))
                     } else {
                         None
@@ -1645,10 +1706,13 @@ fn osc8_hyperlink_at(
     location: TermPoint,
 ) -> Option<alacritty_terminal::term::cell::Hyperlink> {
     let term = terminal.term.lock();
-    if location.line >= term.screen_lines() || location.column.0 >= term.columns() {
+    let grid = term.grid();
+    if location.line < grid.topmost_line()
+        || location.line > grid.bottommost_line()
+        || location.column.0 >= grid.columns()
+    {
         return None;
     }
-    let grid = term.grid();
     let cell = &grid[location];
     if let Some(link) = cell.hyperlink() {
         return Some(link);
@@ -1948,6 +2012,7 @@ pub struct State {
     scrollbar_rect: Cell<Rectangle<f32>>,
     autoscroll: DragAutoscroll,
     preedit: Option<input_method::Preedit>,
+    last_hover_target: Option<String>,
 }
 
 impl State {
@@ -1963,6 +2028,7 @@ impl State {
             scrollbar_rect: Cell::new(Rectangle::default()),
             autoscroll: DragAutoscroll::new(AUTOSCROLL_INTERVAL),
             preedit: None,
+            last_hover_target: None,
         }
     }
 }

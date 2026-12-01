@@ -1,0 +1,27 @@
+name: Daily Upstream Sync (pop-os/cosmic-term)
+
+on:
+  schedule:
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Sync master with pop-os/cosmic-term
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: master
+      - name: Fast-forward master from upstream
+        run: |
+          git config user.name "doctorpos"
+          git config user.email "299732140+doctorpos@users.noreply.github.com"
+          git remote add upstream https://github.com/pop-os/cosmic-term.git
+          git fetch upstream master
+          git merge --ff-only upstream/master
+          git push origin master

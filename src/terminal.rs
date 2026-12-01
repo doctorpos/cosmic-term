@@ -1,7 +1,8 @@
+#[cfg(not(unix))]
+use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, Notify, OnResize, WindowSize},
-    event_loop::{EventLoop, Msg, Notifier},
     grid::Dimensions,
     index::{Boundary, Column, Direction, Line, Point, Side},
     selection::{Selection, SelectionType},
@@ -39,6 +40,11 @@ use tokio::sync::mpsc;
 
 pub use alacritty_terminal::grid::Scroll as TerminalScroll;
 
+#[cfg(unix)]
+use crate::kitty_graphics::{
+    KittyHandleCache, KittyPtyNotifier, SharedCellMetrics, SharedGraphicsStore,
+    spawn_kitty_pty_loop,
+};
 use crate::{
     config::{ColorSchemeKind, Config as AppConfig, ProfileId},
     menu::MenuState,
@@ -254,7 +260,16 @@ pub struct Terminal {
     default_attrs: Attrs<'static>,
     dim_font_weight: Weight,
     mouse_reporter: MouseReporter,
+    #[cfg(unix)]
+    notifier: KittyPtyNotifier,
+    #[cfg(not(unix))]
     notifier: Notifier,
+    #[cfg(unix)]
+    kitty_graphics: SharedGraphicsStore,
+    #[cfg(unix)]
+    kitty_cell_metrics: SharedCellMetrics,
+    #[cfg(unix)]
+    kitty_handle_cache: KittyHandleCache,
     search_regex_opt: Option<RegexSearch>,
     search_value: String,
     shell_pid: Option<u32>,
@@ -335,10 +350,27 @@ impl Terminal {
         #[cfg(windows)]
         let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
 
-        let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
-        let notifier = Notifier(pty_event_loop.channel());
-        let _pty_join_handle = pty_event_loop.spawn();
+        #[cfg(unix)]
+        let (notifier, kitty_graphics, kitty_cell_metrics, kitty_handle_cache) = {
+            let graphics = Arc::new(Mutex::new(cosmic_kitty_core::GraphicsStore::default()));
+            let metrics = SharedCellMetrics::new(cell_width, cell_height);
+            let notifier = spawn_kitty_pty_loop(
+                term.clone(),
+                event_proxy,
+                pty,
+                graphics.clone(),
+                metrics.clone(),
+            )?;
+            (notifier, graphics, metrics, KittyHandleCache::default())
+        };
+        #[cfg(not(unix))]
+        let notifier = {
+            let pty_event_loop =
+                EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
+            let notifier = Notifier(pty_event_loop.channel());
+            let _pty_join_handle = pty_event_loop.spawn();
+            notifier
+        };
 
         Ok(Self {
             active_regex_match: None,
@@ -355,6 +387,12 @@ impl Terminal {
             mouse_reporter: Default::default(),
             needs_update: true,
             notifier,
+            #[cfg(unix)]
+            kitty_graphics,
+            #[cfg(unix)]
+            kitty_cell_metrics,
+            #[cfg(unix)]
+            kitty_handle_cache,
             profile_id_opt,
             search_regex_opt: None,
             search_value: String::new(),
@@ -758,9 +796,70 @@ impl Terminal {
             cell_width,
             cell_height,
         };
+        #[cfg(unix)]
+        self.kitty_cell_metrics.set(cell_width, cell_height);
         self.resize(old_size.width, old_size.height);
 
         self.update();
+    }
+
+    #[cfg(unix)]
+    pub fn visible_kitty_placements(&self) -> Vec<cosmic_kitty_core::VisiblePlacement> {
+        let (viewport_top, screen_lines) = {
+            let term = self.term.lock();
+            let grid = term.grid();
+            let history = grid.history_size() as i64;
+            let offset = grid.display_offset() as i64;
+            (history - offset, grid.screen_lines())
+        };
+        self.kitty_graphics
+            .lock()
+            .map(|store| {
+                store.visible_placements(
+                    viewport_top,
+                    screen_lines,
+                    self.size.cell_width,
+                    self.size.cell_height,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub fn draw_kitty_layer(
+        &mut self,
+        renderer: &mut cosmic::Renderer,
+        placements: &[cosmic_kitty_core::VisiblePlacement],
+        view_position: cosmic::iced::Point,
+        clip_bounds: cosmic::iced::Rectangle,
+        above_text: bool,
+    ) {
+        self.kitty_handle_cache.draw_layer(
+            renderer,
+            placements,
+            view_position,
+            clip_bounds,
+            above_text,
+        );
+    }
+
+    /// Atomically extracts `(line_text, col, osc8_uri)` for a pointer coordinate `(x, y)`
+    /// relative to the terminal viewport origin, under a single `Term` lock with strict
+    /// grid bounds checks so margin pixels or concurrent alternate-screen switches never panic.
+    pub fn hover_cell_context(&self, x: f32, y: f32) -> Option<(String, usize, Option<String>)> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < 0.0
+            || y < 0.0
+            || self.size.cell_width <= 0.0
+            || self.size.cell_height <= 0.0
+        {
+            return None;
+        }
+        let col = (x / self.size.cell_width).floor() as usize;
+        let row = (y / self.size.cell_height).floor() as usize;
+        let term = self.term.lock();
+        extract_hover_cell_from_term(&term, row, col)
     }
 
     pub fn update(&mut self) -> bool {
@@ -1272,8 +1371,207 @@ impl<'a, T> Iterator for HintPostProcessor<'a, T> {
 impl Drop for Terminal {
     fn drop(&mut self) {
         // Ensure shutdown on terminal drop
+        #[cfg(unix)]
+        self.notifier.shutdown();
+        #[cfg(not(unix))]
         if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
             log::warn!("Failed to send shutdown message on dropped terminal: {err}");
         }
+    }
+}
+
+fn line_text_from_grid(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: Line,
+) -> String {
+    if line < grid.topmost_line() || line > grid.bottommost_line() {
+        return String::new();
+    }
+    let cols = grid.columns();
+    let mut s = String::with_capacity(cols);
+    for col in 0..cols {
+        let c = grid[Point::new(line, Column(col))].c;
+        s.push(if c == '\0' { ' ' } else { c });
+    }
+    s
+}
+
+fn extract_hover_cell_from_term<U>(
+    term: &Term<U>,
+    row: usize,
+    col: usize,
+) -> Option<(String, usize, Option<String>)> {
+    let screen_lines = term.screen_lines();
+    let cols = term.columns();
+    if row >= screen_lines || col >= cols {
+        return None;
+    }
+    let grid = term.grid();
+    let location = viewport_to_point(grid.display_offset(), Point::new(row, Column(col)));
+    if location.line < grid.topmost_line()
+        || location.line > grid.bottommost_line()
+        || location.column.0 >= cols
+    {
+        return None;
+    }
+
+    let cell = &grid[location];
+    let osc8_uri = if let Some(link) = cell.hyperlink() {
+        Some(link.uri().to_owned())
+    } else if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        && location.column.0 > 0
+    {
+        let left = Point::new(location.line, Column(location.column.0 - 1));
+        grid[left].hyperlink().map(|link| link.uri().to_owned())
+    } else {
+        None
+    };
+
+    let line_text = line_text_from_grid(grid, location.line);
+    Some((line_text, location.column.0, osc8_uri))
+}
+
+#[cfg(test)]
+mod hover_bounds_tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+
+    #[test]
+    fn hover_cell_never_panics_on_bottom_margin_or_alternate_screen_bounds() {
+        let size = Size {
+            width: 800,
+            height: 400,
+            cell_width: 10.0,
+            cell_height: 20.0,
+        };
+        let term = Term::new(Config::default(), &size, VoidListener);
+        let screen_lines = term.screen_lines();
+        let cols = term.columns();
+
+        // Bottom margin strip (`row == screen_lines`) and right margin (`col == cols`)
+        // previously panicked with index out of bounds in `line_text_at`.
+        assert!(extract_hover_cell_from_term(&term, screen_lines, 0).is_none());
+        assert!(extract_hover_cell_from_term(&term, screen_lines + 5, 0).is_none());
+        assert!(extract_hover_cell_from_term(&term, 0, cols).is_none());
+        assert!(extract_hover_cell_from_term(&term, usize::MAX, usize::MAX).is_none());
+
+        // Out-of-bounds line indices (e.g. negative history line after switching to alternate screen).
+        assert_eq!(
+            line_text_from_grid(term.grid(), Line(screen_lines as i32)),
+            ""
+        );
+        assert_eq!(line_text_from_grid(term.grid(), Line(-1)), "");
+        assert_eq!(line_text_from_grid(term.grid(), Line(-500)), "");
+
+        // Valid cell inside the grid succeeds cleanly.
+        let (text, col_idx, uri) = extract_hover_cell_from_term(&term, 0, 0).expect("valid cell");
+        assert_eq!(text.len(), cols);
+        assert_eq!(col_idx, 0);
+        assert!(uri.is_none());
+    }
+
+    #[test]
+    fn hover_and_popover_stress_under_herdr_alternate_screen_bursts() {
+        use alacritty_terminal::vte::ansi::Processor;
+        use cosmic_lens_core::{
+            CachedPayload, FileInspectResponse, FileKind, LensAction, LensMachine,
+            detect::detect_hover_candidate,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let size = Size {
+            width: 800,
+            height: 400,
+            cell_width: 10.0,
+            cell_height: 20.0,
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &size,
+            VoidListener,
+        )));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writer_term = Arc::clone(&term);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            let mut proc: Processor = Processor::new();
+            let frames: [&[u8]; 4] = [
+                b"\x1b[?1049h\x1b[?2026h\x1b[2J\x1b[HOpen /home/user/AGENTS.md or src/main.rs:42\r\nhttps://example.com\x1b[?2026l",
+                b"\x1b[?2026h\x1b[H\x1b[KInspect /home/user/captures/demo.png now\r\nLine 2\x1b[?2026l",
+                b"\x1b[?1049l\r\nnormal scrollback line 1\r\nnormal scrollback line 2\r\n",
+                b"\x1b[?1049h\x1b[2J\x1b[Hherdr pane switched: Cargo.toml\r\n",
+            ];
+            for round in 0..250 {
+                let mut guard = writer_term.lock_unfair();
+                proc.advance(&mut *guard, frames[round % frames.len()]);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut machine = LensMachine::default();
+        machine.set_tunnel_up(true);
+        let mut iterations = 0usize;
+        while !done.load(Ordering::Acquire) || iterations < 300 {
+            let (screen_lines, cols) = {
+                let guard = term.lock();
+                (guard.screen_lines(), guard.columns())
+            };
+            // Sweep valid rows, bottom margin (`screen_lines`), and right margin (`cols`).
+            for row in [
+                0usize,
+                1,
+                screen_lines.saturating_sub(1),
+                screen_lines,
+                screen_lines + 3,
+            ] {
+                for col in [0usize, 8, 22, cols.saturating_sub(1), cols, cols + 4] {
+                    let cell_ctx = {
+                        let guard = term.lock();
+                        extract_hover_cell_from_term(&guard, row, col)
+                    };
+                    if let Some((line_text, c_idx, uri)) = cell_ctx {
+                        if let Some(cand) =
+                            detect_hover_candidate(&line_text, c_idx, uri.as_deref())
+                        {
+                            let _ = machine.hover_start(cand.target.clone());
+                            if let LensAction::Fetch { req_id, target } =
+                                machine.debounce_fire(true)
+                            {
+                                let payload = CachedPayload::Document(FileInspectResponse {
+                                    path: target.clone(),
+                                    name: target.clone(),
+                                    parent: None,
+                                    kind: FileKind::Text,
+                                    mime: "text/plain".into(),
+                                    size: 16,
+                                    modified_ms: 0,
+                                    language: None,
+                                    text: Some("ok".into()),
+                                    truncated: false,
+                                    entries: None,
+                                    media_url: None,
+                                    related_links: Vec::new(),
+                                });
+                                let _ = machine.deliver_response(req_id, &target, Ok(payload));
+                            }
+                            if iterations.is_multiple_of(3) {
+                                let _ = machine.cancel_or_esc();
+                            }
+                        } else {
+                            let _ = machine.cancel_or_esc();
+                        }
+                    }
+                }
+            }
+            iterations += 1;
+        }
+
+        writer
+            .join()
+            .expect("alternate-screen writer thread panicked");
+        assert!(machine.cache_bytes() <= cosmic_lens_core::DEFAULT_MAX_CACHE_BYTES);
     }
 }

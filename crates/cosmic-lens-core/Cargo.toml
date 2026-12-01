@@ -1,0 +1,20 @@
+[package]
+name = "cosmic-lens-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Pure-Rust, unsafe-free protocol, TLA+-verified state machine, security policy, PDF/SVG/image decoders, and deterministic RAG graph engine for cosmic-term"
+
+[dependencies]
+base64 = "0.22"
+hayro = { version = "0.9", default-features = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
+resvg = "0.50"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "fs", "process"] }
+url = "2.5"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

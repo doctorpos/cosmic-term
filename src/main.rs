@@ -67,6 +67,9 @@ use menu::menu_bar;
 mod menu;
 
 use terminal::{Terminal, TerminalPaneGrid, TerminalScroll};
+#[cfg(unix)]
+mod kitty_graphics;
+mod lens_adapter;
 mod terminal;
 
 use terminal_box::terminal_box;
@@ -462,6 +465,7 @@ pub enum Message {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    Lens(lens_adapter::LensMsg),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -532,6 +536,7 @@ pub struct App {
     shortcut_search_regex: Option<regex::Regex>,
     shortcut_search_value: String,
     modifiers: Modifiers,
+    lens: lens_adapter::LensAdapter,
     #[cfg(feature = "password_manager")]
     password_mgr: password_manager::PasswordManager,
 }
@@ -1889,6 +1894,7 @@ impl Application for App {
             shortcut_search_regex: None,
             shortcut_search_value: String::new(),
             modifiers: Modifiers::empty(),
+            lens: lens_adapter::LensAdapter::new(),
             #[cfg(feature = "password_manager")]
             password_mgr: Default::default(),
         };
@@ -1901,6 +1907,11 @@ impl Application for App {
 
     //TODO: currently the first escape unfocuses, and the second calls this function
     fn on_escape(&mut self) -> Task<Message> {
+        if self.lens.is_overlay_active() {
+            return self
+                .lens
+                .update(lens_adapter::LensMsg::CloseAll, Message::Lens);
+        }
         if self.core.window.show_context {
             // Handle keyboard shortcut page escape
             if let ContextPage::KeyboardShortcuts = self.context_page {
@@ -2429,6 +2440,32 @@ impl Application for App {
             }
             Message::Key(modifiers, physical, key) => {
                 // Hard-coded keys
+                if modifiers.control() && modifiers.shift() {
+                    match &key {
+                        Key::Character(c) if c == " " => {
+                            return self
+                                .lens
+                                .update(lens_adapter::LensMsg::TogglePanel, Message::Lens);
+                        }
+                        Key::Character(c) if c.eq_ignore_ascii_case("k") => {
+                            return self
+                                .lens
+                                .update(lens_adapter::LensMsg::OpenPanelRag, Message::Lens);
+                        }
+                        _ => {}
+                    }
+                }
+                if self.lens.is_overlay_active()
+                    && !self.lens.is_panel_open()
+                    && modifiers.is_empty()
+                    && let Key::Character(c) = &key
+                    && c.eq_ignore_ascii_case("o")
+                    && let Some(url) = self.lens.active_external_url()
+                {
+                    return self
+                        .lens
+                        .update(lens_adapter::LensMsg::OpenExternalUrl(url), Message::Lens);
+                }
                 match key {
                     Key::Named(Named::Copy) => {
                         return self.update(Message::Copy(None));
@@ -3232,6 +3269,9 @@ impl Application for App {
                 self.reset_active_pane_zoom();
                 return self.update_config();
             }
+            Message::Lens(lens_msg) => {
+                return self.lens.update(lens_msg, Message::Lens);
+            }
             Message::Surface(a) => {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
@@ -3404,10 +3444,13 @@ impl Application for App {
             if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
                 let mut terminal_box = terminal_box(terminal, &self.key_binds)
                     .id(terminal_id)
-                    .disabled(self.core.window.show_context)
+                    .disabled(self.core.window.show_context || self.lens.is_panel_open())
                     .on_context_menu(move |menu_state| Message::TabContextMenu(pane, menu_state))
                     .on_middle_click(move || Message::MiddleClick(pane, Some(entity_middle_click)))
                     .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
+                    .on_hover_candidate(Some(Box::new(|ev| {
+                        Message::Lens(lens_adapter::LensMsg::Hover(ev.map(Box::new)))
+                    })))
                     .on_window_focused(|| Message::WindowFocused)
                     .on_window_unfocused(|| Message::WindowUnfocused)
                     .opacity(if t.transparent {
@@ -3533,14 +3576,15 @@ impl Application for App {
         .on_drag(Message::PaneDragged);
 
         //TODO: apply window border radius xs at bottom of window
-        if show_pane_borders {
+        let base: Element<'_, Self::Message> = if show_pane_borders {
             // Each pane draws its own border stroke. Painting a filled
             // container behind the grid instead would stack its alpha with the
             // translucent panes and wash out the blurred backdrop.
             pane_grid.spacing(space_xxxs).into()
         } else {
             pane_grid.into()
-        }
+        };
+        self.lens.wrap_view(base, Message::Lens)
     }
 
     fn system_theme_update(
@@ -3608,6 +3652,7 @@ impl Application for App {
                 Some(dialog) => dialog.subscription(),
                 None => Subscription::none(),
             },
+            self.lens.subscription().map(Message::Lens),
         ])
     }
 }

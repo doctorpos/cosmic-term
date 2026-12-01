@@ -1,0 +1,11 @@
+[package]
+name = "cosmic-lens-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Lightweight PC Unix socket (0600) multiplexer over SSH stdio to herdr-lens --bridge"
+
+[dependencies]
+cosmic-lens-core = { version = "0.1.0", path = "../cosmic-lens-core" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
